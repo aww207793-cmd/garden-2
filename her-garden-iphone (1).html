@@ -1,0 +1,530 @@
+<!DOCTYPE html>
+<html lang="en">
+<head>
+  <meta charset="UTF-8" />
+  <meta name="viewport" content="width=device-width, initial-scale=1.0" />
+  <title>her garden v3</title>
+  <style>
+    html, body { margin: 0; height: 100%; background: #000; overflow: hidden; }
+    canvas { display: block; width: 100vw; height: 100vh; touch-action: none; }
+  </style>
+</head>
+<body>
+<canvas id="c"></canvas>
+<script>
+const cv = document.getElementById("c");
+const ctx = cv.getContext("2d");
+let W, H, DPR, SH, HORIZON, CW;
+let FIELD = [], FF = [], STARS = [], TEXT_PTS = [], HEART_PTS = [], CODE_VIS = [];
+const T0 = performance.now();
+
+// ---------- إعدادات من الرابط ----------
+const PARAMS = new URLSearchParams(location.search);
+const NAME = (PARAMS.get("name") || "").trim().slice(0, 14);
+const TEXT = NAME || "for you";
+const LOW = (navigator.hardwareConcurrency || 8) <= 4;
+
+// ---------- أدوات ----------
+let seed = 7;
+const rnd = () => { seed = (seed * 1664525 + 1013904223) % 4294967296; return seed / 4294967296; };
+const clamp = (v, a = 0, b = 1) => Math.min(b, Math.max(a, v));
+const sm = x => { x = clamp(x); return x * x * (3 - 2 * x); };
+const mix = (a, b, t) => a.map((v, i) => v + (b[i] - v) * t);
+const rgb = (c, a = 1) => `rgba(${c[0] | 0},${c[1] | 0},${c[2] | 0},${a})`;
+
+const SUN_TOP = [201, 111, 122], SUN_BOT = [247, 176, 122];
+const NIGHT_TOP = [11, 16, 36], NIGHT_BOT = [43, 42, 74];
+const GRASS_DAY = [84, 128, 66], GRASS_NIGHT = [18, 36, 34];
+const ROSE_COLS = [
+  [196, 24, 56], [226, 70, 110], [246, 130, 165], [252, 190, 205],
+  [243, 150, 70], [245, 210, 90], [150, 96, 205], [110, 150, 230],
+];
+const DAISY_COL = [255, 252, 246];
+
+const CODE = [
+  ["c", "// spiral down from the sky into her garden"],
+  ["k", "const k = 1 - ease(t / 4.6);"],
+  ["k", "const angle = 1.35 * k * k;"],
+  ["k", "const back = fwd.clone().multiplyScalar(-30 * k);"],
+  ["c", "// fireflies write it in the air"],
+  ["k", `fireflies.forEach((f, i) => f.target = pts[i]); // "${TEXT}"`],
+  ["k", "hearts.forEach(h => h.points = heartCurve(64));"],
+  ["k", "gl_FragColor = mix(day, night, uNight);"],
+];
+const CODE_CHARS = CODE.reduce((s, [, txt]) => s + txt.length, 0);
+
+// ---------- حالة التفاعل ----------
+const TOUCH = { x: 0, y: 0, on: false, amt: 0 };
+let shot = null, nextShot = 6, prevPhase = 0;
+
+// ---------- الصوت (اختياري) ----------
+let AC = null, GAIN = null, soundOn = false;
+function initAudio() {
+  AC = new (window.AudioContext || window.webkitAudioContext)();
+  GAIN = AC.createGain();
+  GAIN.gain.value = 0;
+  GAIN.connect(AC.destination);
+  [261.6, 329.6, 392].forEach(f => {
+    const o = AC.createOscillator();
+    o.type = "sine";
+    o.frequency.value = f;
+    const g = AC.createGain();
+    g.gain.value = 0.25;
+    o.connect(g); g.connect(GAIN);
+    o.start();
+  });
+}
+function toggleSound() {
+  if (!AC) initAudio();
+  if (AC.state === "suspended") AC.resume();
+  soundOn = !soundOn;
+  GAIN.gain.setTargetAtTime(soundOn ? 0.035 : 0, AC.currentTime, 0.4);
+}
+function chime() {
+  if (!AC || !soundOn) return;
+  const o = AC.createOscillator();
+  const g = AC.createGain();
+  o.frequency.value = 987.8;
+  o.connect(g); g.connect(AC.destination);
+  const n = AC.currentTime;
+  g.gain.setValueAtTime(0.0001, n);
+  g.gain.exponentialRampToValueAtTime(0.08, n + 0.02);
+  g.gain.exponentialRampToValueAtTime(0.0001, n + 1.6);
+  o.start(n); o.stop(n + 1.7);
+}
+
+// ---------- بناء المشهد ----------
+function heartPts(cx, cy, s, n) {
+  const out = [];
+  for (let i = 0; i < n; i++) {
+    const a = (i / n) * Math.PI * 2;
+    const x = 16 * Math.pow(Math.sin(a), 3);
+    const y = -(13 * Math.cos(a) - 5 * Math.cos(2 * a) - 2 * Math.cos(3 * a) - Math.cos(4 * a));
+    out.push([cx + x * s, cy + y * s]);
+  }
+  return out;
+}
+
+function textPoints() {
+  const c = document.createElement("canvas");
+  c.width = Math.round(W);
+  c.height = Math.round(SH);
+  const g = c.getContext("2d");
+  let fs = W * 0.2;
+  g.font = `italic 600 ${fs}px Georgia, serif`;
+  const tw = g.measureText(TEXT).width;
+  if (tw > W * 0.9) fs *= (W * 0.9) / tw;
+  g.font = `italic 600 ${fs}px Georgia, serif`;
+  g.fillStyle = "#fff";
+  g.textAlign = "center";
+  g.textBaseline = "middle";
+  g.fillText(TEXT, W / 2, SH * 0.24);
+  const d = g.getImageData(0, 0, c.width, c.height).data;
+  const pts = [];
+  for (let y = 0; y < c.height; y += 4)
+    for (let x = 0; x < c.width; x += 4)
+      if (d[(y * c.width + x) * 4 + 3] > 128) pts.push([x, y]);
+  return pts;
+}
+
+function wrapCode() {
+  const maxChars = Math.max(18, Math.floor((W - 60) / CW));
+  CODE_VIS = [];
+  for (const [type, txt] of CODE) {
+    if (txt.length <= maxChars) { CODE_VIS.push([type, txt]); continue; }
+    for (let i = 0; i < txt.length; i += maxChars) CODE_VIS.push([type, txt.slice(i, i + maxChars)]);
+  }
+}
+
+function build() {
+  seed = 7;
+  HORIZON = SH * 0.42;
+
+  FIELD = [];
+  const nRoses = LOW ? 110 : 230, nGrass = LOW ? 180 : 360, nFF = LOW ? 150 : 280;
+  for (let i = 0; i < nRoses; i++) {
+    const d = Math.pow(rnd(), 0.8);
+    FIELD.push({
+      type: "flower", d, u: rnd(),
+      r: 11 + 13 * rnd(),
+      col: ROSE_COLS[Math.floor(rnd() * ROSE_COLS.length)],
+      rot: rnd() * Math.PI * 2,
+      ph: rnd() * Math.PI * 2,
+      bloomAt: rnd() * 1.5,
+    });
+  }
+  for (let i = 0; i < 40; i++) {
+    const d = Math.pow(rnd(), 0.8);
+    FIELD.push({ type: "daisy", d, u: rnd(), r: 8 + 7 * rnd(), ph: rnd() * 6.28 });
+  }
+  for (let i = 0; i < nGrass; i++) {
+    const d = Math.pow(rnd(), 0.8);
+    FIELD.push({ type: "grass", d, u: rnd(), h: 12 + 28 * rnd(), lean: (rnd() - 0.5) * 10, ph: rnd() * 6.28 });
+  }
+  FIELD.sort((a, b) => a.d - b.d);
+
+  STARS = Array.from({ length: 120 }, () => ({
+    x: rnd() * W, y: rnd() * SH * 0.6, s: 0.6 + rnd() * 1.4, ph: rnd() * 6.28,
+  }));
+
+  TEXT_PTS = textPoints();
+  HEART_PTS = [
+    ...heartPts(W * 0.26, SH * 0.20, W * 0.012, 64),
+    ...heartPts(W * 0.70, SH * 0.14, W * 0.010, 64),
+    ...heartPts(W * 0.82, SH * 0.34, W * 0.008, 64),
+  ];
+
+  FF = Array.from({ length: nFF }, (_, i) => ({
+    bx: rnd() * W,
+    by: SH * (0.22 + 0.6 * rnd()),
+    x: rnd() * W,
+    y: SH * 0.5,
+    ph: rnd() * 6.28,
+    sp: 0.02 + rnd() * 0.02,
+    tText: TEXT_PTS.length ? TEXT_PTS[(i * 37) % TEXT_PTS.length] : null,
+    tHeart: HEART_PTS[i % HEART_PTS.length],
+  }));
+}
+
+function resize() {
+  DPR = Math.min(window.devicePixelRatio || 1, 2);
+  W = cv.clientWidth;
+  H = cv.clientHeight;
+  cv.width = W * DPR;
+  cv.height = H * DPR;
+  ctx.setTransform(DPR, 0, 0, DPR, 0, 0);
+  SH = H * 0.6;
+  HORIZON = SH * 0.42;
+  const fs = Math.max(11, Math.round(W * 0.034));
+  ctx.font = `${fs}px Consolas, "Fira Code", monospace`;
+  CW = ctx.measureText("M").width;
+  build();
+  wrapCode();
+}
+window.addEventListener("resize", resize);
+resize();
+
+// ---------- التفاعل باللمس ----------
+function pointerPos(e) {
+  const r = cv.getBoundingClientRect();
+  return [e.clientX - r.left, e.clientY - r.top];
+}
+cv.addEventListener("pointerdown", e => {
+  const [x, y] = pointerPos(e);
+  if (y > H - 22 && x > W - 90) { toggleSound(); return; }
+  if (y < SH) { TOUCH.x = x; TOUCH.y = y; TOUCH.on = true; }
+});
+cv.addEventListener("pointermove", e => {
+  if (!TOUCH.on) return;
+  const [x, y] = pointerPos(e);
+  TOUCH.x = x; TOUCH.y = Math.min(y, SH);
+});
+const release = () => { TOUCH.on = false; };
+cv.addEventListener("pointerup", release);
+cv.addEventListener("pointercancel", release);
+cv.addEventListener("pointerleave", release);
+
+// ---------- رسم الورد ----------
+function drawRose(x, y, r, c, night, rot, t, ph, bl) {
+  const dark = mix(c, [60, 10, 30], 0.45);
+  const light = mix(c, [255, 255, 255], 0.3);
+  ctx.save();
+  ctx.translate(x, y);
+  ctx.rotate(rot + 0.05 * Math.sin(t * 0.8 + ph));
+
+  if (bl < 0.5) {
+    // برعم قبل التفتح
+    const k = bl / 0.5;
+    ctx.fillStyle = rgb(mix(c, [60, 140, 60], 0.25));
+    ctx.beginPath();
+    ctx.ellipse(0, 0, r * 0.3 * (0.4 + 0.6 * k), r * 0.42 * (0.4 + 0.6 * k), 0, 0, Math.PI * 2);
+    ctx.fill();
+    ctx.fillStyle = rgb([70, 150, 70], 0.9);
+    ctx.beginPath();
+    ctx.ellipse(0, r * 0.2, r * 0.36 * k, r * 0.12 * k, 0, 0, Math.PI * 2);
+    ctx.fill();
+    ctx.restore();
+    return;
+  }
+
+  const bs = clamp(bl, 0, 1.2);
+  const s = 0.55 + 0.45 * bs;
+  ctx.scale(s, s * 0.82);
+
+  for (let k = 0; k < 6; k++) {
+    const a = (k / 6) * Math.PI * 2;
+    ctx.save();
+    ctx.rotate(a);
+    ctx.fillStyle = rgb(mix(dark, c, 0.7));
+    ctx.beginPath();
+    ctx.ellipse(r * 0.52, 0, r * 0.5, r * 0.4, 0, 0, Math.PI * 2);
+    ctx.fill();
+    ctx.strokeStyle = rgb(light, 0.22);
+    ctx.lineWidth = Math.max(0.5, r * 0.05);
+    ctx.stroke();
+    ctx.restore();
+  }
+  for (let k = 0; k < 5; k++) {
+    const a = (k / 5) * Math.PI * 2 + 0.5;
+    ctx.save();
+    ctx.rotate(a);
+    ctx.fillStyle = rgb(mix(c, light, 0.15));
+    ctx.beginPath();
+    ctx.ellipse(r * 0.3, 0, r * 0.32, r * 0.27, 0, 0, Math.PI * 2);
+    ctx.fill();
+    ctx.restore();
+  }
+  for (let k = 0; k < 4; k++) {
+    const a = (k / 4) * Math.PI * 2 + 0.2;
+    ctx.fillStyle = rgb(mix(light, c, 0.4));
+    ctx.beginPath();
+    ctx.ellipse(Math.cos(a) * r * 0.14, Math.sin(a) * r * 0.14, r * 0.16, r * 0.12, a, 0, Math.PI * 2);
+    ctx.fill();
+  }
+  ctx.fillStyle = rgb(mix(dark, [40, 0, 20], 0.5));
+  ctx.beginPath(); ctx.arc(0, 0, r * 0.07, 0, Math.PI * 2); ctx.fill();
+  ctx.restore();
+
+  if (night > 0.2) {
+    ctx.globalCompositeOperation = "lighter";
+    const g = ctx.createRadialGradient(x, y, 0, x, y, r * 2.2);
+    g.addColorStop(0, rgb(c, 0.3 * night));
+    g.addColorStop(1, rgb(c, 0));
+    ctx.fillStyle = g;
+    ctx.beginPath(); ctx.arc(x, y, r * 2.2, 0, Math.PI * 2); ctx.fill();
+    ctx.globalCompositeOperation = "source-over";
+  }
+}
+
+function drawDaisy(x, y, r, rot) {
+  ctx.save();
+  ctx.translate(x, y);
+  ctx.rotate(rot);
+  ctx.fillStyle = rgb(DAISY_COL, 0.95);
+  for (let k = 0; k < 9; k++) {
+    const a = (k / 9) * Math.PI * 2;
+    ctx.beginPath();
+    ctx.ellipse(Math.cos(a) * r * 0.55, Math.sin(a) * r * 0.55, r * 0.36, r * 0.17, a, 0, Math.PI * 2);
+    ctx.fill();
+  }
+  ctx.fillStyle = rgb([245, 200, 70]);
+  ctx.beginPath(); ctx.arc(0, 0, r * 0.28, 0, Math.PI * 2); ctx.fill();
+  ctx.restore();
+}
+
+// نسيم يمر على الحقل
+const wind = (x, t) => Math.sin(t * 0.9 - x * 0.015) * 0.6 + Math.sin(t * 0.4 + x * 0.008) * 0.4;
+
+// ---------- الحلقة الرئيسية ----------
+function frame(now) {
+  const t = (now - T0) / 1000;
+  const cyc = t % 20;
+  const night = sm((cyc - 6) / 4) * (1 - sm((cyc - 17) / 2));
+  const phase = t % 16;
+
+  TOUCH.amt += ((TOUCH.on ? 1 : 0) - TOUCH.amt) * 0.05;
+
+  // صوت الجرس عند كتابة الكلام
+  if (prevPhase < 9 && phase >= 9) chime();
+  prevPhase = phase;
+
+  // السماء
+  const top = mix(SUN_TOP, NIGHT_TOP, night);
+  const bot = mix(SUN_BOT, NIGHT_BOT, night);
+  const sky = ctx.createLinearGradient(0, 0, 0, HORIZON);
+  sky.addColorStop(0, rgb(top));
+  sky.addColorStop(1, rgb(bot));
+  ctx.fillStyle = sky;
+  ctx.fillRect(0, 0, W, HORIZON + 2);
+
+  if (night > 0.05) {
+    for (const s of STARS) {
+      const a = night * (0.4 + 0.6 * Math.sin(t * 2 + s.ph));
+      ctx.fillStyle = `rgba(255,255,240,${a})`;
+      ctx.fillRect(s.x, s.y, s.s, s.s);
+    }
+  }
+
+  // نجمة ساقطة
+  if (!shot && t > nextShot && night > 0.3) {
+    shot = { x: rnd() * W * 0.6, y: SH * (0.05 + rnd() * 0.2), vx: W * 0.9, vy: W * 0.35, t0: t };
+    nextShot = t + 9 + rnd() * 6;
+  }
+  if (shot) {
+    const p = (t - shot.t0) / 1.1;
+    if (p > 1) shot = null;
+    else {
+      const hx = shot.x + shot.vx * p * 0.5, hy = shot.y + shot.vy * p * 0.5;
+      const g = ctx.createLinearGradient(hx - shot.vx * 0.08, hy - shot.vy * 0.08, hx, hy);
+      g.addColorStop(0, "rgba(255,255,255,0)");
+      g.addColorStop(1, `rgba(255,255,255,${0.9 * (1 - p)})`);
+      ctx.strokeStyle = g;
+      ctx.lineWidth = 1.5;
+      ctx.beginPath();
+      ctx.moveTo(hx - shot.vx * 0.08, hy - shot.vy * 0.08);
+      ctx.lineTo(hx, hy);
+      ctx.stroke();
+    }
+  }
+
+  // القمر
+  const mx = W * 0.8, my = SH * 0.16, mr = W * 0.075;
+  const mg = ctx.createRadialGradient(mx, my, mr * 0.6, mx, my, mr * 3.2);
+  mg.addColorStop(0, `rgba(255,248,220,${0.28 + 0.2 * night})`);
+  mg.addColorStop(1, "rgba(255,248,220,0)");
+  ctx.fillStyle = mg;
+  ctx.fillRect(mx - mr * 3.2, my - mr * 3.2, mr * 6.4, mr * 6.4);
+  ctx.fillStyle = `rgba(255,250,228,${0.55 + 0.4 * night})`;
+  ctx.beginPath(); ctx.arc(mx, my, mr, 0, Math.PI * 2); ctx.fill();
+
+  // الأرض
+  const gc = mix(GRASS_DAY, GRASS_NIGHT, night);
+  const ground = ctx.createLinearGradient(0, HORIZON, 0, SH);
+  ground.addColorStop(0, rgb(mix(gc, bot, 0.5)));
+  ground.addColorStop(1, rgb(gc));
+  ctx.fillStyle = ground;
+  ctx.fillRect(0, HORIZON, W, SH - HORIZON);
+
+  // الحقل: من الأبعد للأقرب
+  for (const f of FIELD) {
+    const fy = HORIZON + Math.pow(f.d, 1.5) * (SH * 0.98 - HORIZON);
+    const scale = 0.35 + 1.3 * f.d;
+    const fx = W * 0.5 + (f.u - 0.5) * W * (1.05 + 0.5 * f.d);
+    const w = wind(fx, t);
+
+    if (f.type === "grass") {
+      const lean = f.lean * scale + w * 8 * scale;
+      ctx.strokeStyle = rgb(mix(gc, [30, 80, 40], 0.3 * f.d), 0.85);
+      ctx.lineWidth = Math.max(0.6, 1.2 * scale);
+      ctx.beginPath();
+      ctx.moveTo(fx, fy);
+      ctx.quadraticCurveTo(fx + lean * 0.5, fy - f.h * scale * 0.5, fx + lean, fy - f.h * scale);
+      ctx.stroke();
+    } else if (f.type === "daisy") {
+      drawDaisy(fx + w * 2 * scale, fy, f.r * scale * (W / 400), f.ph + w * 0.1);
+    } else {
+      const r = f.r * scale * (W / 400);
+      // تأثير اللمس: الورد القريب يتفتح أكثر
+      let bl = clamp((t - 0.2 - f.bloomAt) / 1.8, 0, 1);
+      bl = bl * (bl * (3 - 2 * bl));
+      if (TOUCH.amt > 0.01) {
+        const dist = Math.hypot(fx - TOUCH.x, fy - TOUCH.y);
+        bl += TOUCH.amt * Math.exp(-dist * dist / (W * W * 0.02)) * 0.4;
+      }
+      const sway = w * f.r * 0.08 * scale;
+      drawRose(fx + sway, fy, r, f.col, night, f.ph * 0.2 + w * 0.05, t, f.ph, bl);
+    }
+  }
+
+  // اليراعات
+  const writingText = phase >= 3 && phase < 9;
+  const writingHearts = phase >= 9 && phase < 13;
+  for (const f of FF) {
+    let gx, gy, k = f.sp;
+    if (writingText && f.tText) {
+      gx = f.tText[0]; gy = f.tText[1]; k = 0.06;
+    } else if (writingHearts) {
+      gx = f.tHeart[0]; gy = f.tHeart[1]; k = 0.05;
+    } else {
+      gx = f.bx + Math.sin(t * 0.5 + f.ph) * W * 0.05;
+      gy = f.by + Math.cos(t * 0.7 + f.ph) * 12;
+    }
+    // اللمس يجذب اليراعات حوله
+    if (TOUCH.amt > 0.05 && !writingText && !writingHearts) {
+      const pull = TOUCH.amt * 0.7;
+      gx = gx + (TOUCH.x + Math.sin(t * 2 + f.ph) * 30 - gx) * pull;
+      gy = gy + (TOUCH.y + Math.cos(t * 2 + f.ph) * 30 - gy) * pull;
+      k = 0.05;
+    }
+    const jitter = (writingText || writingHearts) ? 0.2 : 0.4;
+    f.x += (gx - f.x) * k + Math.sin(t * 3 + f.ph) * jitter;
+    f.y += (gy - f.y) * k + Math.cos(t * 2.6 + f.ph) * jitter;
+
+    const lit = writingText || writingHearts;
+    const glow = lit ? 1 : (0.45 + 0.55 * (0.5 + 0.5 * Math.sin(t * 3 + f.ph)));
+    const a = glow * (0.35 + 0.65 * Math.max(night, lit ? 1 : 0));
+    ctx.globalCompositeOperation = "lighter";
+    ctx.fillStyle = `rgba(255,240,170,${a * 0.22})`;
+    ctx.beginPath(); ctx.arc(f.x, f.y, 4, 0, Math.PI * 2); ctx.fill();
+    ctx.fillStyle = `rgba(255,252,225,${a})`;
+    ctx.beginPath(); ctx.arc(f.x, f.y, 1.5, 0, Math.PI * 2); ctx.fill();
+    ctx.globalCompositeOperation = "source-over";
+  }
+
+  // عنوان البداية
+  const capA = sm(cyc / 0.8) * (1 - sm((cyc - 3.6) / 0.8));
+  if (capA > 0.01) {
+    ctx.fillStyle = `rgba(255,255,255,${capA})`;
+    ctx.textAlign = "center";
+    ctx.textBaseline = "middle";
+    ctx.font = `${Math.round(W * 0.035)}px Georgia, serif`;
+    ctx.fillText("she loves flowers...", W / 2, SH * 0.1);
+    ctx.font = `italic ${Math.round(W * 0.03)}px Georgia, serif`;
+    ctx.fillText("so I coded her a garden that never wilts", W / 2, SH * 0.16);
+  }
+
+  // لوحة الكود
+  const py = SH;
+  ctx.fillStyle = "#0d1117";
+  ctx.fillRect(0, py, W, H - py);
+  ctx.fillStyle = "#161b22";
+  ctx.fillRect(0, py, W, 26);
+  [["#ff5f56", 14], ["#ffbd2e", 28], ["#27c93f", 42]].forEach(([c, x]) => {
+    ctx.fillStyle = c;
+    ctx.beginPath(); ctx.arc(x, py + 13, 4, 0, Math.PI * 2); ctx.fill();
+  });
+  ctx.fillStyle = "#8b949e";
+  ctx.textAlign = "right";
+  ctx.textBaseline = "middle";
+  ctx.font = `${Math.round(W * 0.025)}px monospace`;
+  ctx.fillText("her-garden — garden.js", W - 12, py + 13);
+
+  const fs = Math.max(11, Math.round(W * 0.034));
+  const lh = fs * 1.6;
+  const typed = Math.floor(t * 24) % (CODE_CHARS + 40);
+  ctx.font = `${fs}px Consolas, "Fira Code", monospace`;
+  ctx.textBaseline = "middle";
+  const top0 = py + 26 + 10;
+  const maxRows = Math.floor((H - 22 - top0) / lh);
+  let offset = 0;
+  let lastRow = -1, lastCount = 0, lastTxt = "";
+  CODE_VIS.forEach(([type, txt], i) => {
+    if (i >= maxRows) return;
+    const y = top0 + lh * i + lh / 2;
+    const count = clamp(typed - offset, 0, txt.length);
+    offset += txt.length;
+    ctx.textAlign = "right";
+    ctx.fillStyle = "#484f58";
+    ctx.fillText(String(i + 1), 40, y);
+    ctx.textAlign = "left";
+    ctx.fillStyle = type === "c" ? "#6a9955" : "#c9d1d9";
+    ctx.fillText(txt.slice(0, count), 52, y);
+    if (count > 0 && count <= txt.length) { lastRow = i; lastCount = count; lastTxt = txt; }
+  });
+  if (Math.floor(t * 2) % 2 === 0 && lastRow >= 0) {
+    const y = top0 + lh * lastRow + lh / 2;
+    const cw = ctx.measureText(lastTxt.slice(0, lastCount)).width;
+    ctx.fillStyle = "#c9d1d9";
+    ctx.fillRect(52 + cw + 2, y - fs * 0.5, fs * 0.5, fs);
+  }
+
+  // شريط الحالة + زر الصوت
+  ctx.fillStyle = "#161b22";
+  ctx.fillRect(0, H - 22, W, 22);
+  ctx.fillStyle = "#3fb950";
+  ctx.beginPath(); ctx.arc(14, H - 11, 3.5, 0, Math.PI * 2); ctx.fill();
+  ctx.fillStyle = "#8b949e";
+  ctx.textAlign = "left";
+  ctx.font = `${Math.round(W * 0.024)}px monospace`;
+  ctx.fillText("live   JavaScript", 24, H - 11);
+  ctx.textAlign = "right";
+  ctx.fillStyle = soundOn ? "#3fb950" : "#8b949e";
+  ctx.fillText(soundOn ? "♪ sound on" : "♪ sound off", W - 10, H - 11);
+
+  requestAnimationFrame(frame);
+}
+
+requestAnimationFrame(frame);
+</script>
+</body>
+</html>
